@@ -1,0 +1,8 @@
+*.pdb
+*.user
+*.suo
+bin/
+obj/
+.vs/
+Thumbs.db
+.DS_Store
