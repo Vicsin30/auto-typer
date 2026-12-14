@@ -12,8 +12,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("AutoTyper")]
 [assembly: AssemblyDescription("Standalone SendInput keyboard auto-typer for remote desktops")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace AutoTyperApp
 {
@@ -21,6 +21,7 @@ namespace AutoTyperApp
     {
         public const int INPUT_KEYBOARD = 1;
         public const uint KEYEVENTF_KEYUP = 0x0002;
+        public const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
         public const ushort VK_TAB = 0x09;
         public const ushort VK_RETURN = 0x0D;
         public const ushort VK_CAPITAL = 0x14;
@@ -91,6 +92,9 @@ namespace AutoTyperApp
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr LoadKeyboardLayoutW(string pwszKLID, uint Flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -247,12 +251,37 @@ namespace AutoTyperApp
             SendKey(VK_LSHIFT, shiftScan, KEYEVENTF_KEYUP, out err);
         }
 
+        private static bool SleepWithCheck(int totalMs, IntPtr targetHwnd, bool abortOnFocusChange, Func<bool> isCancelled, out int abortCode)
+        {
+            abortCode = 0;
+            if (totalMs <= 0) return true;
+            int remaining = totalMs;
+            while (remaining > 0)
+            {
+                if ((isCancelled != null && isCancelled()) || IsEscapeDown())
+                {
+                    abortCode = 4;
+                    return false;
+                }
+                if (abortOnFocusChange && GetForegroundWindow() != targetHwnd)
+                {
+                    abortCode = 5;
+                    return false;
+                }
+                int chunk = remaining > 15 ? 15 : remaining;
+                Thread.Sleep(chunk);
+                remaining -= chunk;
+            }
+            return true;
+        }
+
         public static int TypeText(
             string text,
             IntPtr targetHwnd,
             IntPtr hkl,
             int keyDelayMs,
             int holdMs,
+            int shiftDelayMs,
             int enterDelayMs,
             bool abortOnFocusChange,
             bool skipNonAscii,
@@ -279,10 +308,19 @@ namespace AutoTyperApp
             ushort shiftScan = (ushort)MapVirtualKeyExW(VK_LSHIFT, 0, hkl);
             if (shiftScan == 0) shiftScan = 0x2A;
 
-            bool shiftHeld = false;
+            int effectiveShiftDelay = Math.Max(2, shiftDelayMs);
+            int effectiveHold = Math.Max(1, holdMs);
+
             timeBeginPeriod(1);
             try
             {
+                try
+                {
+                    PostMessageW(targetHwnd, WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+                    Thread.Sleep(20);
+                }
+                catch { }
+
                 for (int idx = 0; idx < text.Length; idx++)
                 {
                     if ((isCancelled != null && isCancelled()) || IsEscapeDown())
@@ -304,13 +342,6 @@ namespace AutoTyperApp
 
                     if (ch == '\n')
                     {
-                        if (shiftHeld)
-                        {
-                            if (SendKey(VK_LSHIFT, shiftScan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
-                            shiftHeld = false;
-                            Thread.Sleep(1);
-                        }
-
                         if (SendKey(VK_RETURN, enterScan, 0, out win32Err) == 0) return 6;
                         if (holdMs > 0) Thread.Sleep(holdMs);
                         if (SendKey(VK_RETURN, enterScan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
@@ -319,18 +350,21 @@ namespace AutoTyperApp
                         typedChars++;
                         currentLine++;
                         if (onProgress != null) onProgress(typedChars, text.Length, currentLine, totalLines);
+
+                        if ((currentLine % 8) == 0)
+                        {
+                            int abortCode;
+                            int breatherMs = Math.Max(45, enterDelayMs * 2);
+                            if (!SleepWithCheck(breatherMs, targetHwnd, abortOnFocusChange, isCancelled, out abortCode))
+                            {
+                                return abortCode;
+                            }
+                        }
                         continue;
                     }
 
                     if (ch == '\t')
                     {
-                        if (shiftHeld)
-                        {
-                            if (SendKey(VK_LSHIFT, shiftScan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
-                            shiftHeld = false;
-                            Thread.Sleep(1);
-                        }
-
                         if (SendKey(VK_TAB, tabScan, 0, out win32Err) == 0) return 6;
                         if (holdMs > 0) Thread.Sleep(holdMs);
                         if (SendKey(VK_TAB, tabScan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
@@ -364,18 +398,24 @@ namespace AutoTyperApp
                     ushort scan = (ushort)MapVirtualKeyExW(vk, 0, hkl);
                     bool needShift = (shiftState & 1) != 0;
 
-                    if (needShift != shiftHeld)
+                    if (needShift)
                     {
-                        uint sFlag = needShift ? 0u : KEYEVENTF_KEYUP;
-                        if (SendKey(VK_LSHIFT, shiftScan, sFlag, out win32Err) == 0) return 6;
-                        shiftHeld = needShift;
-                        Thread.Sleep(1);
+                        if (SendKey(VK_LSHIFT, shiftScan, 0, out win32Err) == 0) return 6;
+                        Thread.Sleep(effectiveShiftDelay);
+                        if (SendKey(vk, scan, 0, out win32Err) == 0) return 6;
+                        Thread.Sleep(effectiveHold);
+                        if (SendKey(vk, scan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
+                        Thread.Sleep(effectiveShiftDelay);
+                        if (SendKey(VK_LSHIFT, shiftScan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
+                        if (keyDelayMs > 0) Thread.Sleep(keyDelayMs);
                     }
-
-                    if (SendKey(vk, scan, 0, out win32Err) == 0) return 6;
-                    if (holdMs > 0) Thread.Sleep(holdMs);
-                    if (SendKey(vk, scan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
-                    if (keyDelayMs > 0) Thread.Sleep(keyDelayMs);
+                    else
+                    {
+                        if (SendKey(vk, scan, 0, out win32Err) == 0) return 6;
+                        if (holdMs > 0) Thread.Sleep(holdMs);
+                        if (SendKey(vk, scan, KEYEVENTF_KEYUP, out win32Err) == 0) return 6;
+                        if (keyDelayMs > 0) Thread.Sleep(keyDelayMs);
+                    }
 
                     typedChars++;
                     if (onProgress != null && (typedChars % 10 == 0 || typedChars == text.Length))
@@ -408,6 +448,7 @@ namespace AutoTyperApp
         private NumericUpDown _numCountdown;
         private NumericUpDown _numKeyDelay;
         private NumericUpDown _numHold;
+        private NumericUpDown _numShiftDelay;
         private NumericUpDown _numEnterDelay;
 
         private CheckBox _chkTrailingEnter;
@@ -440,9 +481,9 @@ namespace AutoTyperApp
 
         public MainForm(string initialFile)
         {
-            Text = "自动打字 (AutoTyper)";
-            Size = new Size(880, 680);
-            MinimumSize = new Size(740, 540);
+            Text = "自动打字 v1.1 (AutoTyper)";
+            Size = new Size(920, 690);
+            MinimumSize = new Size(760, 540);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9.5f);
             TopMost = true;
@@ -513,15 +554,15 @@ namespace AutoTyperApp
             speedBar.WrapContents = true;
             speedBar.Margin = new Padding(0, 0, 0, 6);
 
-            speedBar.Controls.Add(MakeInlineLabel("速度预设:"));
+            speedBar.Controls.Add(MakeInlineLabel("预设:"));
             _cmbPreset = new ComboBox();
             _cmbPreset.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbPreset.Width = 185;
+            _cmbPreset.Width = 220;
             _cmbPreset.Items.AddRange(new object[] {
-                "快速-推荐 (2/1/10 ms)",
-                "极速 (0/1/5 ms)",
-                "稳健 (6/2/15 ms)",
-                "慢速 (12/4/25 ms)",
+                "云桌面稳健-推荐 (6/4/6/35 ms)",
+                "超稳慢速-多层远程 (12/6/10/55 ms)",
+                "快速-低延迟 (3/2/4/20 ms)",
+                "极速-仅限本机 (1/1/2/10 ms)",
                 "自定义"
             });
             _cmbPreset.SelectedIndex = 0;
@@ -529,21 +570,26 @@ namespace AutoTyperApp
             speedBar.Controls.Add(_cmbPreset);
 
             speedBar.Controls.Add(MakeInlineLabel("倒计时(s):"));
-            _numCountdown = MakeNumeric(1, 30, 5, 56);
+            _numCountdown = MakeNumeric(1, 30, 5, 52);
             speedBar.Controls.Add(_numCountdown);
 
-            speedBar.Controls.Add(MakeInlineLabel("字间隔(ms):"));
-            _numKeyDelay = MakeNumeric(0, 100, 2, 58);
+            speedBar.Controls.Add(MakeInlineLabel("字间隔:"));
+            _numKeyDelay = MakeNumeric(0, 100, 6, 54);
             _numKeyDelay.ValueChanged += OnCustomDelayChanged;
             speedBar.Controls.Add(_numKeyDelay);
 
-            speedBar.Controls.Add(MakeInlineLabel("按下(ms):"));
-            _numHold = MakeNumeric(0, 20, 1, 56);
+            speedBar.Controls.Add(MakeInlineLabel("按下:"));
+            _numHold = MakeNumeric(0, 30, 4, 50);
             _numHold.ValueChanged += OnCustomDelayChanged;
             speedBar.Controls.Add(_numHold);
 
-            speedBar.Controls.Add(MakeInlineLabel("换行(ms):"));
-            _numEnterDelay = MakeNumeric(0, 200, 10, 62);
+            speedBar.Controls.Add(MakeInlineLabel("Shift:"));
+            _numShiftDelay = MakeNumeric(2, 50, 6, 50);
+            _numShiftDelay.ValueChanged += OnCustomDelayChanged;
+            speedBar.Controls.Add(_numShiftDelay);
+
+            speedBar.Controls.Add(MakeInlineLabel("换行:"));
+            _numEnterDelay = MakeNumeric(0, 200, 35, 56);
             _numEnterDelay.ValueChanged += OnCustomDelayChanged;
             speedBar.Controls.Add(_numEnterDelay);
 
@@ -630,7 +676,7 @@ namespace AutoTyperApp
             {
                 Text = "就绪：编辑、粘贴或拖入文件，然后点击右侧按钮开始倒计时。",
                 AutoSize = true,
-                MaximumSize = new Size(560, 0),
+                MaximumSize = new Size(600, 0),
                 Anchor = AnchorStyles.Left,
                 Margin = new Padding(0, 6, 10, 4)
             };
@@ -662,10 +708,10 @@ namespace AutoTyperApp
             bottom.Controls.Add(actionRow, 0, 2);
 
             Label lblTip = new Label();
-            lblTip.Text = "提示：输入前请将本机和目标远程桌面都切为【英文输入法】并关闭 Caps Lock；输入中按 Esc 或切走窗口可立即中止。若目标窗口以管理员运行，请右键本软件“以管理员身份运行”。";
+            lblTip.Text = "提示：强烈建议在本机和无影云内按 Win+空格 切换到纯【ENG 英文键盘】（不要停留在中文输入法的“英”模式，避免高频 Shift 触发中英文切换导致丢大小写和下划线）；按 Esc 或切窗口可随时中止。";
             lblTip.ForeColor = Color.DimGray;
             lblTip.AutoSize = true;
-            lblTip.MaximumSize = new Size(830, 0);
+            lblTip.MaximumSize = new Size(870, 0);
             lblTip.Margin = new Padding(0, 6, 0, 0);
             bottom.Controls.Add(lblTip, 0, 3);
 
@@ -701,7 +747,7 @@ namespace AutoTyperApp
                 Maximum = max,
                 Value = val,
                 Width = width,
-                Margin = new Padding(0, 2, 8, 0)
+                Margin = new Padding(0, 2, 6, 0)
             };
         }
 
@@ -750,10 +796,10 @@ namespace AutoTyperApp
             {
                 switch (_cmbPreset.SelectedIndex)
                 {
-                    case 0: SetDelays(2, 1, 10); break;
-                    case 1: SetDelays(0, 1, 5); break;
-                    case 2: SetDelays(6, 2, 15); break;
-                    case 3: SetDelays(12, 4, 25); break;
+                    case 0: SetDelays(6, 4, 6, 35); break;
+                    case 1: SetDelays(12, 6, 10, 55); break;
+                    case 2: SetDelays(3, 2, 4, 20); break;
+                    case 3: SetDelays(1, 1, 2, 10); break;
                 }
             }
             finally
@@ -762,10 +808,11 @@ namespace AutoTyperApp
             }
         }
 
-        private void SetDelays(int keyDelay, int hold, int enterDelay)
+        private void SetDelays(int keyDelay, int hold, int shiftDelay, int enterDelay)
         {
             _numKeyDelay.Value = keyDelay;
             _numHold.Value = hold;
+            _numShiftDelay.Value = shiftDelay;
             _numEnterDelay.Value = enterDelay;
         }
 
@@ -932,6 +979,7 @@ namespace AutoTyperApp
             _numCountdown.Enabled = !running;
             _numKeyDelay.Enabled = !running;
             _numHold.Enabled = !running;
+            _numShiftDelay.Enabled = !running;
             _numEnterDelay.Enabled = !running;
         }
 
@@ -964,6 +1012,7 @@ namespace AutoTyperApp
             int countdown = (int)_numCountdown.Value;
             int keyDelay = (int)_numKeyDelay.Value;
             int hold = (int)_numHold.Value;
+            int shiftDelay = (int)_numShiftDelay.Value;
             int enterDelay = (int)_numEnterDelay.Value;
             bool skipNonAscii = _chkSkipNonAscii.Checked;
             bool abortOnFocus = _chkAbortOnFocus.Checked;
@@ -1050,6 +1099,7 @@ namespace AutoTyperApp
                         hkl,
                         keyDelay,
                         hold,
+                        shiftDelay,
                         enterDelay,
                         abortOnFocus,
                         skipNonAscii,
