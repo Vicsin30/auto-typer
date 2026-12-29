@@ -17,6 +17,43 @@ using System.Windows.Forms;
 
 namespace AutoTyperApp
 {
+    internal static class TextRules
+    {
+        // Keep LF internally, including for files that only use CR. WinForms expects CRLF.
+        internal static string NormalizeNewlines(string text)
+        {
+            return (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
+        }
+
+        internal static string ToEditorText(string text)
+        {
+            return NormalizeNewlines(text).Replace("\n", Environment.NewLine);
+        }
+
+        internal static bool IsHanComment(string line)
+        {
+            string trimmed = line.TrimStart();
+            if (!trimmed.StartsWith("#", StringComparison.Ordinal)) return false;
+
+            // Check Han ideographs, including supplementary planes, not all non-ASCII text.
+            for (int i = 1; i < trimmed.Length; i++)
+            {
+                int cp = trimmed[i];
+                if (char.IsSurrogatePair(trimmed, i))
+                {
+                    cp = char.ConvertToUtf32(trimmed, i);
+                    i++;
+                }
+                if (cp == 0x3007 ||
+                    (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+                    (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
+                    (cp >= 0x2A700 && cp <= 0x2EE5F) || (cp >= 0x2F800 && cp <= 0x2FA1F) ||
+                    (cp >= 0x30000 && cp <= 0x3347F)) return true;
+            }
+            return false;
+        }
+    }
+
     public static class NativeTyper
     {
         public const int INPUT_KEYBOARD = 1;
@@ -297,6 +334,7 @@ namespace AutoTyperApp
             skippedCount = 0;
             win32Err = 0;
 
+            text = TextRules.NormalizeNewlines(text);
             int totalLines = 1;
             for (int i = 0; i < text.Length; i++)
             {
@@ -334,12 +372,6 @@ namespace AutoTyperApp
                     }
 
                     char ch = text[idx];
-                    if (ch == '\r')
-                    {
-                        typedChars++;
-                        continue;
-                    }
-
                     if (ch == '\n')
                     {
                         if (SendKey(VK_RETURN, enterScan, 0, out win32Err) == 0) return 6;
@@ -537,7 +569,7 @@ namespace AutoTyperApp
             _btnOpen.Click += BtnOpen_Click;
             _btnSave = MakeButton("保存...");
             _btnSave.Click += BtnSave_Click;
-            _btnStripComments = MakeButton("去除中文注释行");
+            _btnStripComments = MakeButton("去除含汉字的注释行");
             _btnStripComments.Click += BtnStripComments_Click;
 
             toolbar.Controls.Add(_btnPaste);
@@ -777,7 +809,7 @@ namespace AutoTyperApp
                 if (files != null && files.Length > 0 && File.Exists(files[0]))
                 {
                     string content = File.ReadAllText(files[0], Encoding.UTF8);
-                    _editor.Text = content.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                    _editor.Text = TextRules.ToEditorText(content);
                     UpdateStats();
                     _lblStatus.Text = "已拖入加载：" + Path.GetFileName(files[0]);
                 }
@@ -837,7 +869,7 @@ namespace AutoTyperApp
                 if (!string.IsNullOrEmpty(initialFile) && File.Exists(initialFile))
                 {
                     string content = File.ReadAllText(initialFile, Encoding.UTF8);
-                    _editor.Text = content.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                    _editor.Text = TextRules.ToEditorText(content);
                     _lblStatus.Text = "已加载文件：" + Path.GetFileName(initialFile);
                     return;
                 }
@@ -846,7 +878,7 @@ namespace AutoTyperApp
                 if (File.Exists(draft))
                 {
                     string content = File.ReadAllText(draft, Encoding.UTF8);
-                    _editor.Text = content.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                    _editor.Text = TextRules.ToEditorText(content);
                     _lblStatus.Text = "已恢复上次未清空的草稿。";
                 }
             }
@@ -863,7 +895,7 @@ namespace AutoTyperApp
                 if (Clipboard.ContainsText())
                 {
                     string clip = Clipboard.GetText();
-                    _editor.Text = clip.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                    _editor.Text = TextRules.ToEditorText(clip);
                     UpdateStats();
                     _lblStatus.Text = "已从剪贴板粘贴文本。";
                 }
@@ -886,7 +918,7 @@ namespace AutoTyperApp
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     string content = File.ReadAllText(dlg.FileName, Encoding.UTF8);
-                    _editor.Text = content.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                    _editor.Text = TextRules.ToEditorText(content);
                     UpdateStats();
                     _lblStatus.Text = "已打开：" + dlg.FileName;
                 }
@@ -901,7 +933,7 @@ namespace AutoTyperApp
                 dlg.FileName = "input.txt";
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
-                    string normalized = _editor.Text.Replace("\r\n", "\n");
+                    string normalized = TextRules.NormalizeNewlines(_editor.Text);
                     File.WriteAllText(dlg.FileName, normalized, new UTF8Encoding(false));
                     _lblStatus.Text = "已保存到：" + dlg.FileName;
                 }
@@ -910,21 +942,14 @@ namespace AutoTyperApp
 
         private void BtnStripComments_Click(object sender, EventArgs e)
         {
-            string normalized = _editor.Text.Replace("\r\n", "\n");
+            string normalized = TextRules.NormalizeNewlines(_editor.Text);
             string[] lines = normalized.Split('\n');
             List<string> kept = new List<string>();
             int removed = 0;
 
             foreach (string line in lines)
             {
-                string trimmed = line.TrimStart();
-                bool hasNonAscii = false;
-                for (int i = 0; i < line.Length; i++)
-                {
-                    if (line[i] > 127) { hasNonAscii = true; break; }
-                }
-
-                if (trimmed.StartsWith("#") && hasNonAscii)
+                if (TextRules.IsHanComment(line))
                 {
                     removed++;
                     continue;
@@ -938,14 +963,13 @@ namespace AutoTyperApp
                 UpdateStats();
             }
             _lblStatus.Text = removed > 0
-                ? string.Format("已移除 {0} 行中文 # 注释。", removed)
-                : "未发现包含中文的 # 注释行。";
+                ? string.Format("已移除 {0} 行含汉字的 # 注释。", removed)
+                : "未发现含汉字的 # 注释行。";
         }
 
         private void UpdateStats()
         {
-            string text = _editor.Text ?? "";
-            string normalized = text.Replace("\r\n", "\n");
+            string normalized = TextRules.NormalizeNewlines(_editor.Text);
             int lineCount = string.IsNullOrEmpty(normalized) ? 0 : normalized.Split('\n').Length;
             int nonAscii = 0;
             for (int i = 0; i < normalized.Length; i++)
@@ -997,7 +1021,7 @@ namespace AutoTyperApp
         {
             if (_isRunning) return;
 
-            string raw = (_editor.Text ?? "").Replace("\r\n", "\n");
+            string raw = TextRules.NormalizeNewlines(_editor.Text);
             if (string.IsNullOrEmpty(raw))
             {
                 _lblStatus.Text = "文本框为空，请先输入或粘贴内容。";
@@ -1174,7 +1198,7 @@ namespace AutoTyperApp
                 string draft = DraftFilePath;
                 string dir = Path.GetDirectoryName(draft);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(draft, (_editor.Text ?? "").Replace("\r\n", "\n"), new UTF8Encoding(false));
+                File.WriteAllText(draft, TextRules.NormalizeNewlines(_editor.Text), new UTF8Encoding(false));
             }
             catch { }
         }
